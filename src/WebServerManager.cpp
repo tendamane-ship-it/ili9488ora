@@ -466,6 +466,16 @@ static bool parseHistoryUint32(
     return true;
 }
 
+static float historyPressureHpa(uint16_t storedDeciHpa)
+{
+    // Older firmware stored hPa at 0.1x; normalize those records on read only.
+    constexpr uint16_t LEGACY_PRESSURE_MAX_DECI_HPA = 999;
+    if (storedDeciHpa <= LEGACY_PRESSURE_MAX_DECI_HPA)
+        return storedDeciHpa * 10.0f;
+
+    return storedDeciHpa / 10.0f;
+}
+
 void WebServerManager::handleApiHistory()
 {
     SensorHistory::Info info{};
@@ -517,7 +527,16 @@ void WebServerManager::handleApiHistory()
     {
         const uint32_t firstId = info.oldestId;
         const uint32_t lastId = info.newestId;
-        for (uint32_t id = firstId; ; ++id)
+        uint32_t firstScannedId = firstId;
+        if (hasAfter)
+        {
+            if (after >= lastId)
+                firstScannedId = 0;
+            else if (after >= firstId)
+                firstScannedId = after + 1;
+        }
+
+        for (uint32_t id = firstScannedId; id != 0; ++id)
         {
             SensorHistory::Record record{};
             if (SensorHistory::readRecord(id, record) &&
@@ -546,7 +565,7 @@ void WebServerManager::handleApiHistory()
                 else
                     item["humidityPercent"] = nullptr;
                 if (record.validMask & (1U << 2))
-                    item["pressureHpa"] = record.pressureDeciHpa / 10.0f;
+                    item["pressureHpa"] = historyPressureHpa(record.pressureDeciHpa);
                 else
                     item["pressureHpa"] = nullptr;
                 if (record.validMask & (1U << 3))

@@ -39,6 +39,21 @@ uint32_t lastSampleAttemptMs = 0;
 uint32_t storedRecordCount = 0;
 uint32_t highestObservedSequence = 0;
 
+struct CachedRecordMetadata
+{
+    uint32_t id;
+    uint32_t timestamp;
+};
+
+CachedRecordMetadata cachedRecords[RECORD_CAPACITY] = {};
+Info cachedInfo{};
+uint32_t cachedMetadataCutoff = 0;
+uint32_t cachedEarliestTimestamp = 0;
+uint32_t cachedStorageTotalBytes = 0;
+uint32_t cachedStorageUsedBytes = 0;
+uint32_t cachedStorageFreeBytes = 0;
+bool metadataCacheValid = false;
+
 uint16_t calculateCrc(const Record& record)
 {
     const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&record);
@@ -66,22 +81,6 @@ uint32_t recordOffset(uint32_t id)
     return ((id - 1) % RECORD_CAPACITY) * RECORD_SIZE_BYTES;
 }
 
-bool readSlot(uint32_t slot, Record& record)
-{
-    if (!historyFile || slot >= RECORD_CAPACITY)
-        return false;
-
-    const uint32_t offset = slot * RECORD_SIZE_BYTES;
-    if (!historyFile.seek(offset, SeekSet))
-        return false;
-
-    if (historyFile.read(reinterpret_cast<uint8_t*>(&record), sizeof(record)) != sizeof(record))
-        return false;
-
-    return isValidRecord(record) &&
-        ((record.id - 1) % RECORD_CAPACITY) == slot;
-}
-
 bool readRawSlot(uint32_t slot, Record& record)
 {
     if (!historyFile || slot >= RECORD_CAPACITY ||
@@ -99,6 +98,69 @@ bool readRecordAtId(uint32_t id, Record& record)
         return false;
 
     return isValidRecord(record) && record.id == id;
+}
+
+uint32_t currentRetentionCutoff()
+{
+    const time_t now = time(nullptr);
+    if (!utcTimeSynchronized ||
+        now < MINIMUM_VALID_EPOCH + RETENTION_SECONDS)
+        return 0;
+
+    return static_cast<uint32_t>(now - RETENTION_SECONDS);
+}
+
+void rebuildMetadataCache(uint32_t cutoff)
+{
+    cachedInfo = {};
+    cachedInfo.available = storageReady;
+    cachedInfo.retentionCutoffTimestamp = cutoff;
+    cachedInfo.storageTotalBytes = cachedStorageTotalBytes;
+    cachedInfo.storageUsedBytes = cachedStorageUsedBytes;
+    cachedInfo.storageFreeBytes = cachedStorageFreeBytes;
+    cachedEarliestTimestamp = 0;
+
+    for (uint32_t slot = 0; slot < RECORD_CAPACITY; ++slot)
+    {
+        const CachedRecordMetadata& record = cachedRecords[slot];
+        if (record.id == 0 || (cutoff != 0 && record.timestamp < cutoff))
+            continue;
+
+        ++cachedInfo.count;
+        if (cachedInfo.oldestId == 0 || record.id < cachedInfo.oldestId)
+        {
+            cachedInfo.oldestId = record.id;
+            cachedInfo.oldestTimestamp = record.timestamp;
+        }
+        if (record.id > cachedInfo.newestId)
+        {
+            cachedInfo.newestId = record.id;
+            cachedInfo.newestTimestamp = record.timestamp;
+        }
+        if (cachedEarliestTimestamp == 0 ||
+            record.timestamp < cachedEarliestTimestamp)
+            cachedEarliestTimestamp = record.timestamp;
+    }
+
+    cachedMetadataCutoff = cutoff;
+    metadataCacheValid = true;
+}
+
+void refreshMetadataCache(uint32_t cutoff)
+{
+    const bool retentionWindowChanged =
+        cutoff < cachedMetadataCutoff ||
+        (cutoff > cachedMetadataCutoff &&
+            cachedEarliestTimestamp != 0 &&
+            cutoff > cachedEarliestTimestamp);
+    if (!metadataCacheValid || retentionWindowChanged)
+    {
+        rebuildMetadataCache(cutoff);
+        return;
+    }
+
+    cachedMetadataCutoff = cutoff;
+    cachedInfo.retentionCutoffTimestamp = cutoff;
 }
 
 bool writeZeroes(File& file, uint32_t start, uint32_t length)
@@ -191,6 +253,7 @@ void rebuildIndex()
 
     for (uint32_t slot = 0; slot < RECORD_CAPACITY; ++slot)
     {
+        cachedRecords[slot] = {};
         Record record{};
         if (!readRawSlot(slot, record))
             continue;
@@ -202,11 +265,15 @@ void rebuildIndex()
         if (plausibleSequence && record.id > highestObservedSequence)
             highestObservedSequence = record.id;
 
-        if (!isValidRecord(record))
+        if (!isValidRecord(record) ||
+            ((record.id - 1) % RECORD_CAPACITY) != slot)
             continue;
 
+        cachedRecords[slot] = {record.id, record.timestamp};
         ++storedRecordCount;
     }
+
+    rebuildMetadataCache(currentRetentionCutoff());
 }
 
 template <typename T>
@@ -246,8 +313,8 @@ void appendSample(uint32_t timestamp)
     {
         record.temperatureCentiC = scaledValue<int16_t>(bmeTemp, 100.0f);
         record.humidityCentiPercent = scaledValue<uint16_t>(bmeHumidity, 100.0f);
-        // BME680 raw pressure is in Pa; store 0.1 hPa units.
-        record.pressureDeciHpa = scaledValue<uint16_t>(bmePressure, 0.1f);
+        // BSEC2 supplies pressure in hPa; store 0.1 hPa units.
+        record.pressureDeciHpa = scaledValue<uint16_t>(bmePressure, 10.0f);
         record.gasDeciKOhm = scaledValue<uint32_t>(bmeGas, 10.0f);
         record.validMask |= VALID_TEMPERATURE | VALID_HUMIDITY |
             VALID_PRESSURE | VALID_GAS;
@@ -291,7 +358,11 @@ void appendSample(uint32_t timestamp)
         return;
     }
 
-    rebuildIndex();
+    const uint32_t slot = (record.id - 1) % RECORD_CAPACITY;
+    if (cachedRecords[slot].id == 0)
+        ++storedRecordCount;
+    cachedRecords[slot] = {verified.id, verified.timestamp};
+    rebuildMetadataCache(currentRetentionCutoff());
 }
 }
 
@@ -317,6 +388,11 @@ bool begin()
     if (!prepareHistoryFile())
         return false;
 
+    cachedStorageTotalBytes = SPIFFS.totalBytes();
+    cachedStorageUsedBytes = SPIFFS.usedBytes();
+    cachedStorageFreeBytes = cachedStorageTotalBytes > cachedStorageUsedBytes
+        ? cachedStorageTotalBytes - cachedStorageUsedBytes
+        : 0;
     storageReady = true;
     rebuildIndex();
     Serial.printf(
@@ -351,47 +427,8 @@ void update(bool utcSynchronized)
 
 void getInfo(Info& info)
 {
-    info.available = storageReady;
-    info.count = 0;
-    info.oldestId = 0;
-    info.newestId = 0;
-    info.oldestTimestamp = 0;
-    info.newestTimestamp = 0;
-    info.retentionCutoffTimestamp = 0;
-
-    const time_t now = time(nullptr);
-    const uint32_t cutoff = utcTimeSynchronized &&
-        now >= MINIMUM_VALID_EPOCH + RETENTION_SECONDS
-        ? static_cast<uint32_t>(now - RETENTION_SECONDS)
-        : 0;
-    info.retentionCutoffTimestamp = cutoff;
-    if (storageReady)
-    {
-        for (uint32_t slot = 0; slot < RECORD_CAPACITY; ++slot)
-        {
-            Record record{};
-            if (!readSlot(slot, record) ||
-                (cutoff != 0 && record.timestamp < cutoff))
-                continue;
-
-            ++info.count;
-            if (info.oldestId == 0 || record.id < info.oldestId)
-            {
-                info.oldestId = record.id;
-                info.oldestTimestamp = record.timestamp;
-            }
-            if (record.id > info.newestId)
-            {
-                info.newestId = record.id;
-                info.newestTimestamp = record.timestamp;
-            }
-        }
-    }
-    info.storageTotalBytes = storageReady ? SPIFFS.totalBytes() : 0;
-    info.storageUsedBytes = storageReady ? SPIFFS.usedBytes() : 0;
-    info.storageFreeBytes = info.storageTotalBytes > info.storageUsedBytes
-        ? info.storageTotalBytes - info.storageUsedBytes
-        : 0;
+    refreshMetadataCache(currentRetentionCutoff());
+    info = cachedInfo;
 }
 
 bool readRecord(uint32_t id, Record& record)

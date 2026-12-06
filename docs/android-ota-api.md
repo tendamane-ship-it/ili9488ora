@@ -16,7 +16,7 @@ Starting pairing rotates the key and invalidates the previously paired app.
 - `GET /api/ota/status`: update state and last result. The last result survives
   restart.
 - `POST /api/ota/check`: JSON manifest `{ "model": "ILI9488-ESP32-S3",
-  "version": "1.0.1", "size": 123456, "sha256": "<64 hex chars>" }`.
+  "version": "1.0.3", "size": 123456, "sha256": "<64 hex chars>" }`.
   Returns `available` and a rejection `reason`; it does not change device state.
 
 ## Pairing
